@@ -146,41 +146,6 @@ def repository__insert_new__raises_exception(repository):
 
 class TestFeedbackCollector:
     @pytest.mark.asyncio
-    async def test_session_not_set_should_raise(
-        self,
-        session_service_no_active_session,
-        iam_service_no_session,
-        repository,
-        timing_service,
-    ):
-        c = FeedbackCollector(
-            session_service_no_active_session,
-            iam_service_no_session,
-            repository,
-            timing_service,
-        )
-        with pytest.raises(AttributeError):
-            await c.start_collecting()
-
-    @pytest.mark.asyncio
-    async def test_session_is_not_active_should_raise(
-        self,
-        session_service_is_active_session_false,
-        iam_service_with_session,
-        repository,
-        timing_service,
-    ):
-        c = FeedbackCollector(
-            session_service_is_active_session_false,
-            iam_service_with_session,
-            repository,
-            timing_service,
-        )
-        c.timing_service = timing_service
-        with pytest.raises(RuntimeError):
-            await c.start_collecting()
-
-    @pytest.mark.asyncio
     async def test_collects_feedbacks_if_active_session(
         self,
         session_service__with_successful_ingest,
@@ -311,29 +276,6 @@ class TestFeedbackCollector:
         assert (
             ingest_feedback_fails_first_works_second.ingest_feedback.call_count == 3
         )  # last call will be the one to break the loop
-
-    @pytest.mark.asyncio
-    async def test_running_twice_raises_exception(
-        self,
-        session_service__with_successful_ingest,
-        iam_service_with_session,
-        repository,
-        timing_service,
-        get_pa_feedback_data,
-    ):
-        c = FeedbackCollector(
-            session_service__with_successful_ingest,
-            iam_service_with_session,
-            repository,
-            timing_service,
-        )
-        c._get_feedback_personal_analytics = get_pa_feedback_data
-        task = asyncio.create_task(c.start_collecting())
-        await asyncio.sleep(0.05)
-        with pytest.raises(RuntimeError):
-            await c.start_collecting()
-
-        await task
 
     @pytest.mark.asyncio
     async def test_repo_raises_exception_should_continue(

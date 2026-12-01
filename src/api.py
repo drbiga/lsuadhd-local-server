@@ -102,6 +102,9 @@ def create_app(
                 return {"status": "error", "message": "No active session. Cannot start collection."}, status.HTTP_400_BAD_REQUEST
             # Check if worker is already running
             if feedback_collector.worker_is_running:
+                # The loop can be left over from an earlier session (the laptop slept through
+                # its end), so it must save under the session that is running now
+                await feedback_collector.refresh_collection_login()
                 return {"status": "error", "message": "Collection already running."}, status.HTTP_409_CONFLICT
             worker_task = asyncio.create_task(feedback_collector.start_collecting())
             browser_task = asyncio.create_task(browser_service.start_browser_worker())

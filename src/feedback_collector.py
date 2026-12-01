@@ -14,6 +14,7 @@ from feedback import (
 from feedback_repository import FeedbackRepository
 from timing import TimingService
 from services import SessionService, IamService
+from session import IamSession
 
 
 class FeedbackCollector:
@@ -41,6 +42,8 @@ class FeedbackCollector:
         self.feedback_count = 0
         self.worker_is_running = False
         self.lock_worker_is_running = asyncio.Lock()
+        # The login the loop saves its feedbacks under (see refresh_collection_login)
+        self.collection_login: IamSession | None = None
 
     async def start_collecting(self):
         """Loop that collects the feedbacks for the session.
@@ -90,6 +93,10 @@ class FeedbackCollector:
                 self.worker_is_running = False
             return
 
+        # The session number set at login goes stale when the app stays open between
+        # sessions, so look it up again every time a collection starts
+        await self.refresh_collection_login()
+
         # Feedback ids restart at 1 for every session, so this counter has to restart too.
         self.feedback_count = 0
 
@@ -127,10 +134,9 @@ class FeedbackCollector:
 
             # Save locally before sending, so the data survives upload failure
             # insert_new gives the feedback its per-session id
+            login_for_this_feedback = self.collection_login
             try:
-                await self.repository.insert_new(
-                    feedback, self.iam_service.get_iam_session()
-                )
+                await self.repository.insert_new(feedback, login_for_this_feedback)
             except Exception as e:
                 logging.error(
                     f"[ worker ] Error while saving the feedback locally: {traceback.format_exc()}"
@@ -184,6 +190,40 @@ class FeedbackCollector:
 
     def get_feedback_count_for_session(self) -> int:
         return self.feedback_count
+
+    async def refresh_collection_login(self) -> None:
+        """Collect under a copy of the current login, with the number of the session running
+        now. A copy, so a later login cannot change it mid-collection. If the lookup fails,
+        the number stays None: feedbacks still upload live but are not saved locally."""
+        collection_login = self.iam_service.get_iam_session().model_copy(deep=True)
+        collection_login.session_num = await self._look_up_current_session_num(collection_login)
+        if collection_login.session_num is None:
+            logging.error(
+                "[ FeedbackCollector ] Could not look up the current session number, "
+                "feedbacks will not be saved locally"
+            )
+        else:
+            logging.info(
+                f"[ FeedbackCollector ] Collecting feedbacks for session {collection_login.session_num}"
+            )
+        self.collection_login = collection_login
+
+    async def _look_up_current_session_num(self, login: IamSession) -> int | None:
+        """The running session is the lowest one the student has not finished yet.
+        Returns None if the backend could not tell."""
+        try:
+            # Ask about this login's student, even if another account logs in meanwhile
+            remaining_session_nums = (
+                await self.session_service.get_remaining_sessions_seqnum(login)
+            )
+            if remaining_session_nums:
+                return min(remaining_session_nums)
+            logging.error("[ FeedbackCollector ] Session number lookup: no session came back")
+        except Exception:
+            logging.error(
+                "[ FeedbackCollector ] Session number lookup failed: " + traceback.format_exc()
+            )
+        return None
 
     async def _get_feedback_personal_analytics(self) -> PaFeedback:
         pa_feedback = await get_feedback_personal_analytics()

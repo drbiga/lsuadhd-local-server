@@ -246,11 +246,17 @@ class SessionService:
             return False
         return True
 
-    async def get_remaining_sessions_seqnum(self) -> list[int]:
+    async def get_remaining_sessions_seqnum(
+        self, iam_session: IamSession | None = None
+    ) -> list[int]:
+        """The session numbers the student has not finished yet. Without iam_session it asks
+        for the last login posted to the laptop"""
+        if iam_session is None:
+            iam_session = self.iam_session
         async with httpx.AsyncClient(timeout=SessionService.TIMEOUT_SECONDS) as client:
             response = await client.get(
-                f"{self.base_url}/session_execution/student/{self.iam_session.user.username}/remaining_sessions",
-                headers={"Authorization": f"Bearer {self.iam_session.token}"},
+                f"{self.base_url}/session_execution/student/{iam_session.user.username}/remaining_sessions",
+                headers={"Authorization": f"Bearer {iam_session.token}"},
             )
 
             # Check for HTTP error status

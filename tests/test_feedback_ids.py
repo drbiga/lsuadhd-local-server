@@ -37,10 +37,11 @@ class TestNumberingContinuesAboveTheCloud:
 
         # Before this fix the local table was empty, so numbering restarted at 1 and the
         # cloud had to refuse ids 1 to 18 one by one
-        assert fake_backend.uploads[0]["feedback_id"] == 19
-        # The second sample is collected and saved before its upload is told the session ended
+        assert [upload["feedback_id"] for upload in fake_backend.uploads] == [19, 20]
+        # The second sample was refused with "session over", so its local copy is deleted:
+        # refused-on-purpose samples are not study data
         saved_ids = [row["id"] for row in await repository.get_feedbacks_for_session("p768", 2)]
-        assert saved_ids == [19, 20]
+        assert saved_ids == [19]
 
     @pytest.mark.asyncio
     async def test_a_session_the_cloud_knows_nothing_about_starts_at_one(
@@ -81,8 +82,9 @@ class TestNumberingContinuesAboveTheCloud:
         # 6, not 3: the cloud only holds up to 2, but the laptop must not hand out an id a
         # local row already has
         assert [upload["feedback_id"] for upload in fake_backend.uploads] == [6, 7, 8]
+        # Sample 8 was refused with "session over", so its local copy is deleted
         saved_ids = [row["id"] for row in await repository.get_feedbacks_for_session("p768", 2)]
-        assert saved_ids == [1, 2, 3, 4, 5, 6, 7, 8]
+        assert saved_ids == [1, 2, 3, 4, 5, 6, 7]
 
     @pytest.mark.asyncio
     async def test_an_id_the_cloud_chose_itself_is_not_handed_out_again(
@@ -113,9 +115,10 @@ class TestNumberingContinuesAboveTheCloud:
         # The cloud filed the first sample under id 1 and said so, so the second is sent as 2
         assert [upload["feedback_id"] for upload in fake_backend.uploads] == [-1, 2]
         assert collector.highest_id_in_cloud == 2
-        # Only the second sample has a local row, because the first save is the one that failed
+        # No local rows remain: the first save failed, and the second sample was refused
+        # with "session over" so its local copy is deleted
         saved_ids = [row["id"] for row in await repository.get_feedbacks_for_session("p768", 2)]
-        assert saved_ids == [2]
+        assert saved_ids == []
 
     @pytest.mark.asyncio
     async def test_an_id_is_only_read_back_from_the_backend_s_own_answer(

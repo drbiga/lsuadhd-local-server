@@ -9,6 +9,8 @@ import json
 
 import asyncio
 
+from enum import StrEnum, auto
+
 from pydantic import BaseModel
 from pydantic_core import ValidationError
 
@@ -19,6 +21,69 @@ from feedback import Feedback
 class HealthCheckError(Exception):
     def __init__(self) -> None:
         super().__init__("Health Check Error. Could not connect to the server")
+
+
+class LiveUploadOutcome(StrEnum):
+    ACCEPTED = auto()
+    # 400 errcode 1: the student has no running session
+    REFUSED_SESSION_OVER = auto()
+    # 405 errcode 3: the session takes no feedback right now (end of reading, the survey waits)
+    REFUSED_NOT_ACCEPTING = auto()
+    # No answer, an error, or a page that is not the backend's own answer
+    NO_DECISION = auto()
+
+
+class LiveUploadAnswer(BaseModel):
+    outcome: LiveUploadOutcome
+    # Only for an accepted upload: the id and session the backend stored the feedback under
+    stored_feedback_id: int | None = None
+    stored_session_num: int | None = None
+
+
+def read_live_upload_answer(
+    status_code: int, response: object, sent_feedback_id: int
+) -> LiveUploadAnswer:
+    """Decide by the backend's own errcode, never by the status alone. A 400 can also mean
+    "not authorized", and a proxy or web filter can answer with a page of its own. So a 200
+    counts as accepted only when the body is the backend's stored feedback for this upload."""
+    if not isinstance(response, dict):
+        return LiveUploadAnswer(outcome=LiveUploadOutcome.NO_DECISION)
+
+    if status_code == 200:
+        stored_feedback_id = response.get("id")
+        session_info = response.get("session_info")
+        stored_session_num = (
+            session_info.get("session_seqnum") if isinstance(session_info, dict) else None
+        )
+        is_the_stored_feedback_for_this_upload = (
+            isinstance(stored_feedback_id, int)
+            and isinstance(stored_session_num, int)
+            and "output" in response
+            and (sent_feedback_id < 0 or stored_feedback_id == sent_feedback_id)
+        )
+        if is_the_stored_feedback_for_this_upload:
+            return LiveUploadAnswer(
+                outcome=LiveUploadOutcome.ACCEPTED,
+                stored_feedback_id=stored_feedback_id,
+                stored_session_num=stored_session_num,
+            )
+        return LiveUploadAnswer(outcome=LiveUploadOutcome.NO_DECISION)
+
+    detail = response.get("detail")
+    errcode = detail.get("errcode") if isinstance(detail, dict) else None
+    if errcode == 6:
+        # FEEDBACK_ID_ALREADY_TAKEN: the cloud stored nothing, the sample stays in the
+        # local backup. Logged on its own line because it means this session's numbering
+        # disagrees with the cloud's
+        logging.error(
+            f"[ read_live_upload_answer ] The cloud refused id {sent_feedback_id}: "
+            "another feedback of this session already has it"
+        )
+    if status_code == 400 and errcode == 1:
+        return LiveUploadAnswer(outcome=LiveUploadOutcome.REFUSED_SESSION_OVER)
+    if status_code == 405 and errcode == 3:
+        return LiveUploadAnswer(outcome=LiveUploadOutcome.REFUSED_NOT_ACCEPTING)
+    return LiveUploadAnswer(outcome=LiveUploadOutcome.NO_DECISION)
 
 class SessionProgress(BaseModel):
     stage: str
@@ -202,7 +267,7 @@ class SessionService:
 
         return True
 
-    async def ingest_feedback(self, feedback: Feedback) -> bool:
+    async def ingest_feedback(self, feedback: Feedback) -> LiveUploadAnswer:
         response = None
         status_code = None
         try:
@@ -238,32 +303,12 @@ class SessionService:
 
         if response is None:
             logging.error("[ SessionService.ingest_feedback ] response was none")
-            return True
+            return LiveUploadAnswer(outcome=LiveUploadOutcome.NO_DECISION)
 
         logging.info("[ SessionService.ingest_feedback ] Feedback sent")
         logging.info(f"[ SessionService.ingest_feedback ] Server response: {response}")
 
-        # errcode 1 = STUDENT_DOES_NOT_HAVE_ACTIVE_SESSION (session ended)
-        if "detail" in response and response["detail"].get("errcode") == 1:
-            return False
-        # errcode 6 = FEEDBACK_ID_ALREADY_TAKEN. The cloud stored nothing, so this sample is
-        # only in the local backup. Logged on its own line because it means the numbering of
-        # this session disagrees with the cloud's
-        if "detail" in response and response["detail"].get("errcode") == 6:
-            logging.error(
-                f"[ SessionService.ingest_feedback ] The cloud refused id {feedback.seqnum}: "
-                "another feedback of this session already has it"
-            )
-        # An accepted upload answers with the stored feedback, so its "id" is the id the cloud
-        # filed this sample under. It differs from the id that was sent only when the laptop
-        # sent -1, which it does when the local save failed and the cloud had to choose the id.
-        # Reading it back is what keeps the next sample numbered above it. "output" has to be
-        # there too: a proxy can answer 200 as well, and its page is not a stored feedback
-        if status_code == 200 and isinstance(response, dict) and "output" in response:
-            id_the_cloud_used = response.get("id")
-            if isinstance(id_the_cloud_used, int) and id_the_cloud_used > 0:
-                feedback.seqnum = id_the_cloud_used
-        return True
+        return read_live_upload_answer(status_code, response, feedback.seqnum)
 
     async def get_remaining_sessions_seqnum(
         self, iam_session: IamSession | None = None

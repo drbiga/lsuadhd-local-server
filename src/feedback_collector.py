@@ -1,3 +1,4 @@
+import os
 import json
 import logging
 
@@ -13,7 +14,7 @@ from feedback import (
 )
 from feedback_repository import FeedbackRepository
 from timing import TimingService
-from services import SessionService, IamService
+from services import SessionService, IamService, LiveUploadAnswer, LiveUploadOutcome
 from session import IamSession
 
 
@@ -137,29 +138,30 @@ class FeedbackCollector:
                 continue
 
             # Save locally before sending, so the data survives upload failure
-            # insert_new gives the feedback its per-session id
+            # insert_new gives the feedback its per-session id. Until then it has none (-1),
+            # and -1 makes the backend assign the id itself, the same path it uses for
+            # older clients that send no id at all. If insert_new recorded an id before its
+            # save failed, the feedback keeps that recorded id instead of falling back to -1.
+            # One login for this feedback's save and clean-up, even if a /collection call
+            # gives the loop a new one meanwhile
+            feedback.seqnum = -1
             login_for_this_feedback = self.collection_login
+            feedback_was_saved_locally = False
             try:
                 await self.repository.insert_new(
                     feedback, login_for_this_feedback, self.highest_id_in_cloud
                 )
+                feedback_was_saved_locally = True
             except Exception as e:
                 logging.error(
                     f"[ worker ] Error while saving the feedback locally: {traceback.format_exc()}"
                 )
-                # The local insert is what assigns the real per-session id, so it never ran.
-                # seqnum still holds self.feedback_count, which counts every feedback this
-                # process has ever collected across all sessions - not this session's id.
-                # Send -1 so the backend assigns the id itself, the same path it uses for
-                # older clients that send no id at all
-                feedback.seqnum = -1
 
             logging.info("Sending feedback")
             logging.info(json.dumps(feedback.model_dump()))
+            answer = LiveUploadAnswer(outcome=LiveUploadOutcome.NO_DECISION)
             try:
-                session_still_active = await self.session_service.ingest_feedback(
-                    feedback
-                )
+                answer = await self.session_service.ingest_feedback(feedback)
             except TimeoutError:
                 logging.error("[ worker ] The server took too long to respond")
             except Exception as e:
@@ -167,13 +169,27 @@ class FeedbackCollector:
                     f"[ worker ] Error while sending feedback: {traceback.format_exc()}"
                 )
 
-            # No later sample of this session may be numbered at or below this one. After an
-            # accepted upload seqnum holds the id the cloud filed it under, which is the id
-            # the cloud chose itself when the laptop sent -1. After a failed upload seqnum
-            # still holds the local id, and the cloud may have stored it anyway, so that id
-            # is kept out of use too
-            if feedback.seqnum > self.highest_id_in_cloud:
-                self.highest_id_in_cloud = feedback.seqnum
+            await self._handle_live_upload_answer(
+                answer, feedback, login_for_this_feedback, feedback_was_saved_locally
+            )
+            session_still_active = (
+                answer.outcome != LiveUploadOutcome.REFUSED_SESSION_OVER
+            )
+
+            # No later sample of this session may be numbered at or below this one. An
+            # accepted answer names the id the cloud filed this sample under (the cloud
+            # chose it itself when the laptop sent -1). After a failed upload the local id
+            # still counts: the cloud may have stored it anyway, so it stays out of use too
+            highest_id_this_iteration = feedback.seqnum
+            if (
+                answer.outcome == LiveUploadOutcome.ACCEPTED
+                and answer.stored_feedback_id is not None
+                and answer.stored_feedback_id > highest_id_this_iteration
+            ):
+                highest_id_this_iteration = answer.stored_feedback_id
+            if highest_id_this_iteration > self.highest_id_in_cloud:
+                self.highest_id_in_cloud = highest_id_this_iteration
+
 
             logging.info(f"Session is still active: {session_still_active}")
 
@@ -205,16 +221,65 @@ class FeedbackCollector:
     def get_feedback_count_for_session(self) -> int:
         return self.feedback_count
 
+
+    async def _handle_live_upload_answer(
+        self,
+        answer: LiveUploadAnswer,
+        feedback: Feedback,
+        login: IamSession,
+        feedback_was_saved_locally: bool,
+    ) -> None:
+        """Keep or delete this feedback's local copy, by what the server decided"""
+        logging.info(f"[ FeedbackCollector ] Live upload answer: {answer.outcome}")
+        student_name = login.user.username
+        refused_on_purpose = answer.outcome in (
+            LiveUploadOutcome.REFUSED_SESSION_OVER,
+            LiveUploadOutcome.REFUSED_NOT_ACCEPTING,
+        )
+        try:
+            if answer.outcome == LiveUploadOutcome.ACCEPTED:
+                # For a feedback sent with id -1 the backend chose the id, so record it too
+                await self.repository.record_used_feedback_id(
+                    student_name, answer.stored_session_num, answer.stored_feedback_id
+                )
+                if login.session_num is None:
+                    # The session number lookup failed, but the backend just said which session
+                    # it filed this feedback in. Later feedbacks are saved and numbered again
+                    login.session_num = answer.stored_session_num
+                    logging.info(
+                        f"[ FeedbackCollector ] Collecting feedbacks for session {login.session_num}, taken from the live upload answer"
+                    )
+            if refused_on_purpose and feedback_was_saved_locally:
+                # Feedbacks the server refuses on purpose are not study data (the owner's
+                # 2026-11-18 rule), so they are never kept on the laptop
+                await self.repository.delete_feedback(
+                    student_name, login.session_num, feedback.seqnum
+                )
+        except Exception:
+            logging.error(
+                f"[ FeedbackCollector ] Error while updating the local backup: {traceback.format_exc()}"
+            )
+
+        # A screenshot without a saved row can never be sent again
+        if refused_on_purpose or not feedback_was_saved_locally:
+            try:
+                os.remove(feedback.screenshot)
+            except OSError:
+                logging.error(
+                    f"[ FeedbackCollector ] Could not delete screenshot {feedback.screenshot}: {traceback.format_exc()}"
+                )
+
     async def refresh_collection_login(self) -> None:
         """Collect under a copy of the current login, with the number of the session running
         now. A copy, so a later login cannot change it mid-collection. If the lookup fails,
-        the number stays None: feedbacks still upload live but are not saved locally."""
+        the number stays None: feedbacks still upload live but are not saved locally. The
+        first accepted upload gives the number back (see _handle_live_upload_answer)."""
         collection_login = self.iam_service.get_iam_session().model_copy(deep=True)
         collection_login.session_num = await self._look_up_current_session_num(collection_login)
         if collection_login.session_num is None:
             logging.error(
                 "[ FeedbackCollector ] Could not look up the current session number, "
-                "feedbacks will not be saved locally"
+                "feedbacks will not be saved locally until an upload is accepted"
             )
         else:
             logging.info(
@@ -252,7 +317,9 @@ class FeedbackCollector:
 
     async def _look_up_current_session_num(self, login: IamSession) -> int | None:
         """The running session is the lowest one the student has not finished yet.
-        Returns None if the backend could not tell."""
+        Returns None if the backend could not tell. One try, no retries: the owner
+        removed the retries on 2026-11-20 to keep this simple, and the data backed
+        it (1 failed lookup in 938 since)."""
         try:
             # Ask about this login's student, even if another account logs in meanwhile
             remaining_session_nums = (

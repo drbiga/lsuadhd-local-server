@@ -43,6 +43,18 @@ class FeedbackRepository:
                     );
                 """
             )
+            # A separate table, not a new column: older builds insert into personal_analytics
+            # with exactly 10 values and would fail on an 11th column
+            await db.execute(
+                """
+                    CREATE TABLE IF NOT EXISTS highest_feedback_id_per_session (
+                        student_name TEXT NOT NULL,
+                        session_seqnum INTEGER NOT NULL,
+                        highest_feedback_id INTEGER NOT NULL,
+                        PRIMARY KEY (student_name, session_seqnum)
+                    );
+                """
+            )
             await db.commit()
             if not self.table_was_created:
                 logging.info(
@@ -74,9 +86,17 @@ class FeedbackRepository:
         personal_analytics = feedback.personal_analytics_data
 
         async with aiosqlite.connect(self.db_path) as db:
+            # Lock the database while the id is chosen, so two writers cannot pick the same id
+            await db.execute("BEGIN IMMEDIATE")
             next_id = await self._next_feedback_id(
                 db, session.user.username, session.session_num, highest_id_in_cloud
             )
+            # Record the id as used before saving the feedback, so it is never handed
+            # out again even if the save below fails
+            await self._record_used_feedback_id(
+                db, session.user.username, session.session_num, next_id
+            )
+            await db.commit()
             feedback.seqnum = next_id
             await db.execute(
                 """
@@ -120,8 +140,66 @@ class FeedbackRepository:
             """,
             (student_name, session_seqnum),
         )
-        (max_id,) = await cursor.fetchone()
-        return max(max_id or 0, highest_id_in_cloud) + 1
+        (max_saved_id,) = await cursor.fetchone()
+
+        cursor = await db.execute(
+            """
+                SELECT highest_feedback_id FROM highest_feedback_id_per_session
+                WHERE student_name = ? AND session_seqnum = ?
+            """,
+            (student_name, session_seqnum),
+        )
+        row = await cursor.fetchone()
+        highest_used_id = row[0] if row is not None else 0
+
+        return max(max_saved_id or 0, highest_used_id, highest_id_in_cloud) + 1
+
+    async def record_used_feedback_id(
+        self, student_name: str, session_seqnum: int, feedback_id: int
+    ) -> None:
+        """Remember an id the backend stored a feedback under, so it is never handed out again"""
+        if not self.table_was_created:
+            await self.create_table_if_not_exists()
+
+        async with aiosqlite.connect(self.db_path) as db:
+            await self._record_used_feedback_id(db, student_name, session_seqnum, feedback_id)
+            await db.commit()
+
+    async def _record_used_feedback_id(
+        self,
+        db: aiosqlite.Connection,
+        student_name: str,
+        session_seqnum: int,
+        feedback_id: int,
+    ) -> None:
+        """Remember that this id was used in the session. A lower id never lowers the record."""
+        await db.execute(
+            """
+                INSERT INTO highest_feedback_id_per_session
+                    (student_name, session_seqnum, highest_feedback_id)
+                VALUES (?, ?, ?)
+                ON CONFLICT (student_name, session_seqnum) DO UPDATE SET
+                    highest_feedback_id = MAX(highest_feedback_id, excluded.highest_feedback_id)
+            """,
+            (student_name, session_seqnum, feedback_id),
+        )
+
+    async def delete_feedback(
+        self, student_name: str, session_seqnum: int, feedback_id: int
+    ) -> None:
+        """Delete one locally-saved feedback. Its id stays recorded as used."""
+        if not self.table_was_created:
+            await self.create_table_if_not_exists()
+
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                """
+                    DELETE FROM personal_analytics
+                    WHERE id = ? AND session_seqnum = ? AND student_name = ?
+                """,
+                (feedback_id, session_seqnum, student_name),
+            )
+            await db.commit()
 
     async def get_all(self) -> list[dict]:
         if not self.table_was_created:

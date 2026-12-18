@@ -181,7 +181,7 @@ class SessionService:
             raise RuntimeError(
                 "[ Backend.get_session_progress ] IamSession is still none"
             )
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=SessionService.TIMEOUT_SECONDS) as client:
             progress = await client.get(
                 f"{self.base_url}/session_execution/student/{self.iam_session.user.username}/session",
                 headers={"Authorization": f"Bearer {self.iam_session.token}"}
@@ -267,7 +267,10 @@ class SessionService:
 
         return True
 
-    async def ingest_feedback(self, feedback: Feedback) -> LiveUploadAnswer:
+    async def ingest_feedback(
+        self, feedback: Feedback, iam_session: IamSession
+    ) -> LiveUploadAnswer:
+        """Upload one feedback live, for the login the collection loop runs under"""
         response = None
         status_code = None
         try:
@@ -277,8 +280,8 @@ class SessionService:
                     timeout=SessionService.TIMEOUT_SECONDS
                 ) as client:
                     http_response = await client.post(
-                        f"{self.base_url}/session_execution/student/{self.iam_session.user.username}/session/feedback",
-                        headers={"Authorization": f"Bearer {self.iam_session.token}"},
+                        f"{self.base_url}/session_execution/student/{iam_session.user.username}/session/feedback",
+                        headers={"Authorization": f"Bearer {iam_session.token}"},
                         params={
                             "pa_feedback_str": json.dumps(
                                 feedback.personal_analytics_data.model_dump()

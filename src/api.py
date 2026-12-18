@@ -37,9 +37,19 @@ def create_app(
         # so if a new release was published while this build is running, shut down
         # so the user has to relaunch for the update.
         if is_stale():
-            asyncio.get_event_loop().call_later(
-                0.5, os.kill, os.getpid(), signal.SIGINT
-            )
+            if feedback_collector.worker_is_running:
+                # Quitting now would end the running session's feedbacks.
+                # The app updates itself at its next start instead
+                return {"status": "out_of_date"}
+
+            def quit_unless_a_loop_started_meanwhile():
+                # The website fires its pre-session checks in one burst, and one of
+                # them can start the collection loop inside this half-second window.
+                # Re-check at fire time so an update never kills a running session.
+                if not feedback_collector.worker_is_running:
+                    os.kill(os.getpid(), signal.SIGINT)
+
+            asyncio.get_event_loop().call_later(0.5, quit_unless_a_loop_started_meanwhile)
             return {"status": "out_of_date"}
         return {"status": "current"}
 

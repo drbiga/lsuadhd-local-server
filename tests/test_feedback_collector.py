@@ -6,6 +6,13 @@ import asyncio
 from session import IamSession, User
 from feedback_collector import FeedbackCollector
 from feedback import Feedback, PaFeedback
+from services import LiveUploadAnswer, LiveUploadOutcome
+
+
+ACCEPTED = LiveUploadAnswer(
+    outcome=LiveUploadOutcome.ACCEPTED, stored_feedback_id=1, stored_session_num=1
+)
+SESSION_OVER = LiveUploadAnswer(outcome=LiveUploadOutcome.REFUSED_SESSION_OVER)
 
 
 @pytest.fixture
@@ -34,7 +41,8 @@ def session_service__ingest__raises_exception():
     mock = Mock()
     mock.is_session_active = AsyncMock(return_value=True)
     mock.ingest_feedback = AsyncMock()
-    mock.ingest_feedback.side_effect = [Exception("Something went wrong"), False]
+    mock.ingest_feedback.side_effect = [Exception("Something went wrong"), SESSION_OVER]
+    mock.get_remaining_sessions_seqnum = AsyncMock(return_value=[1])
 
     return mock
 
@@ -56,8 +64,9 @@ def session_service_is_session_active_true():
 @pytest.fixture
 def session_service__with_successful_ingest():
     mock = Mock()
+    mock.get_remaining_sessions_seqnum = AsyncMock(return_value=[1])
     mock.ingest_feedback = AsyncMock()
-    mock.ingest_feedback.side_effect = [True, False]
+    mock.ingest_feedback.side_effect = [ACCEPTED, SESSION_OVER]
     mock.is_session_active = AsyncMock()
     mock.is_session_active.side_effect = [True, False]
 
@@ -68,7 +77,8 @@ def session_service__with_successful_ingest():
 def session_service_no_active_session():
     mock = Mock()
     mock.is_session_active = AsyncMock(return_value=True)
-    mock.ingest_feedback = AsyncMock(return_value=False)
+    mock.ingest_feedback = AsyncMock(return_value=SESSION_OVER)
+    mock.get_remaining_sessions_seqnum = AsyncMock(return_value=[1])
     return mock
 
 
@@ -76,6 +86,8 @@ def session_service_no_active_session():
 def repository():
     mock = Mock()
     mock.insert_new = AsyncMock()
+    mock.record_used_feedback_id = AsyncMock()
+    mock.delete_feedback = AsyncMock()
 
     return mock
 
@@ -125,12 +137,13 @@ def collect_feedback():
 @pytest.fixture
 def ingest_feedback_fails_first_works_second():
     mock = Mock()
+    mock.get_remaining_sessions_seqnum = AsyncMock(return_value=[1])
     mock.is_session_active = AsyncMock(return_value=True)
     mock.ingest_feedback = AsyncMock()
     mock.ingest_feedback.side_effect = [
         TimeoutError(),
-        True,
-        False,  # adding a false to let the loop break and finish the start_collecting
+        ACCEPTED,
+        SESSION_OVER,  # adding a session over to let the loop break and finish the start_collecting
     ]
     return mock
 
@@ -278,7 +291,7 @@ class TestFeedbackCollector:
         )  # last call will be the one to break the loop
 
     @pytest.mark.asyncio
-    async def test_repo_raises_exception_should_continue(
+    async def test_repo_raises_exception_with_no_active_session_should_continue(
         self,
         session_service_no_active_session,
         iam_service_with_session,

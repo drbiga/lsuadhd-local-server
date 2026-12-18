@@ -50,14 +50,18 @@ class FeedbackRepository:
                 )
                 self.table_was_created = True
 
-    async def insert_new(self, feedback: Feedback, session: IamSession) -> int:
+    async def insert_new(
+        self, feedback: Feedback, session: IamSession, highest_id_in_cloud: int = 0
+    ) -> int:
         """
         Save one set of feedback locally, give it a per-session id and return it.
 
-        The id is "largest id thus far + 1". 
-        
-        Important!! The local database the source of truth for feedback ids.
-        The local ID is sent to the backend so local/cloud remain in sync.
+        The id is "largest id this session already used + 1", counting both the rows saved
+        here and highest_id_in_cloud, the highest id the cloud holds for the session (the
+        collector asks for it when collection starts). The cloud can be ahead of the local
+        rows: it numbers the samples itself whenever the laptop uploads without an id.
+        Counting both is what stops a second sample being sent with an id the cloud already
+        gave to another one, which the cloud has to refuse.
         """
         if not self.table_was_created:
             await self.create_table_if_not_exists()
@@ -71,7 +75,7 @@ class FeedbackRepository:
 
         async with aiosqlite.connect(self.db_path) as db:
             next_id = await self._next_feedback_id(
-                db, session.user.username, session.session_num
+                db, session.user.username, session.session_num, highest_id_in_cloud
             )
             feedback.seqnum = next_id
             await db.execute(
@@ -98,11 +102,15 @@ class FeedbackRepository:
         return next_id
 
     async def _next_feedback_id(
-        self, db: aiosqlite.Connection, student_name: str, session_seqnum: int
+        self,
+        db: aiosqlite.Connection,
+        student_name: str,
+        session_seqnum: int,
+        highest_id_in_cloud: int = 0,
     ) -> int:
         """
-        Return the next per-session feedback id. Getting the ID from the table 
-        (instead of memory counter) ensures itll stay correct even if the collector 
+        Return the next per-session feedback id. Getting the ID from the table
+        (instead of memory counter) ensures itll stay correct even if the collector
         restarts mid-session.
         """
         cursor = await db.execute(
@@ -113,7 +121,7 @@ class FeedbackRepository:
             (student_name, session_seqnum),
         )
         (max_id,) = await cursor.fetchone()
-        return (max_id or 0) + 1
+        return max(max_id or 0, highest_id_in_cloud) + 1
 
     async def get_all(self) -> list[dict]:
         if not self.table_was_created:

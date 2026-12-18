@@ -204,6 +204,7 @@ class SessionService:
 
     async def ingest_feedback(self, feedback: Feedback) -> bool:
         response = None
+        status_code = None
         try:
             with open(feedback.screenshot, "rb") as screenshot_file:
                 logging.info("Sending feedback")
@@ -222,6 +223,7 @@ class SessionService:
                         files={"screenshot_file": screenshot_file},
                     )
                 response = http_response.json()
+                status_code = http_response.status_code
         except httpx.TimeoutException:
             raise TimeoutError()
         except json.JSONDecodeError:
@@ -244,6 +246,23 @@ class SessionService:
         # errcode 1 = STUDENT_DOES_NOT_HAVE_ACTIVE_SESSION (session ended)
         if "detail" in response and response["detail"].get("errcode") == 1:
             return False
+        # errcode 6 = FEEDBACK_ID_ALREADY_TAKEN. The cloud stored nothing, so this sample is
+        # only in the local backup. Logged on its own line because it means the numbering of
+        # this session disagrees with the cloud's
+        if "detail" in response and response["detail"].get("errcode") == 6:
+            logging.error(
+                f"[ SessionService.ingest_feedback ] The cloud refused id {feedback.seqnum}: "
+                "another feedback of this session already has it"
+            )
+        # An accepted upload answers with the stored feedback, so its "id" is the id the cloud
+        # filed this sample under. It differs from the id that was sent only when the laptop
+        # sent -1, which it does when the local save failed and the cloud had to choose the id.
+        # Reading it back is what keeps the next sample numbered above it. "output" has to be
+        # there too: a proxy can answer 200 as well, and its page is not a stored feedback
+        if status_code == 200 and isinstance(response, dict) and "output" in response:
+            id_the_cloud_used = response.get("id")
+            if isinstance(id_the_cloud_used, int) and id_the_cloud_used > 0:
+                feedback.seqnum = id_the_cloud_used
         return True
 
     async def get_remaining_sessions_seqnum(
@@ -275,6 +294,30 @@ class SessionService:
                 return []
 
             return [s["seqnum"] for s in session_list]
+
+    async def get_highest_feedback_id_in_cloud(
+        self, iam_session: IamSession, session_seqnum: int
+    ) -> int:
+        """
+        The highest sample id the cloud holds for this session, or 0 when it holds none.
+        The collector asks for it when collection starts and numbers above it, so a sample is
+        never sent with an id the cloud already gave to another one. Unlike
+        get_cloud_feedback_ids this counts every row the cloud has, not only the labelled ones.
+        """
+        async with httpx.AsyncClient(timeout=SessionService.TIMEOUT_SECONDS) as client:
+            response = await client.get(
+                f"{self.base_url}/session_execution/student/{iam_session.user.username}/session/{session_seqnum}/highest_feedback_id",
+                headers={"Authorization": f"Bearer {iam_session.token}"},
+            )
+
+        if response.status_code != 200:
+            logging.error(
+                f"[ SessionService.get_highest_feedback_id_in_cloud ] HTTP {response.status_code}: {response.text}"
+            )
+            return 0
+
+        highest_id = response.json()
+        return highest_id if isinstance(highest_id, int) and highest_id > 0 else 0
 
     async def get_cloud_feedback_ids(
         self, student_name: str, session_seqnum: int

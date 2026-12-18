@@ -41,11 +41,22 @@ class FakeBackend:
         # What the laptop sent: one dict per live upload
         self.uploads = []
         self.stored_ids_by_session = {}
+        # The highest id the cloud already holds per session, as the laptop will be told
+        self.highest_feedback_id_by_session = {}
+        self.highest_feedback_id_lookups_that_fail = 0
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if request.method == "POST" and path.endswith("/session/feedback"):
             return self._answer_live_upload(request)
+        if request.method == "GET" and path.endswith("/highest_feedback_id"):
+            if self.highest_feedback_id_lookups_that_fail > 0:
+                self.highest_feedback_id_lookups_that_fail -= 1
+                return httpx.Response(500, json={"status": "err", "message": "Something went wrong"})
+            session_seqnum = int(path.split("/")[-2])
+            return httpx.Response(
+                200, json=self.highest_feedback_id_by_session.get(session_seqnum, 0)
+            )
         if path.endswith("/remaining_sessions"):
             self.remaining_sessions_lookups_for.append(path.split("/")[3])
             if self.remaining_sessions_lookups_that_fail > 0:

@@ -44,6 +44,10 @@ class FeedbackCollector:
         self.lock_worker_is_running = asyncio.Lock()
         # The login the loop saves its feedbacks under (see refresh_collection_login)
         self.collection_login: IamSession | None = None
+        # The highest sample id this session may no longer use, so numbering continues above
+        # it instead of repeating an id the cloud already holds. Set from the cloud when
+        # collection starts, then raised by every upload (see start_collecting)
+        self.highest_id_in_cloud = 0
 
     async def start_collecting(self):
         """Loop that collects the feedbacks for the session.
@@ -136,7 +140,9 @@ class FeedbackCollector:
             # insert_new gives the feedback its per-session id
             login_for_this_feedback = self.collection_login
             try:
-                await self.repository.insert_new(feedback, login_for_this_feedback)
+                await self.repository.insert_new(
+                    feedback, login_for_this_feedback, self.highest_id_in_cloud
+                )
             except Exception as e:
                 logging.error(
                     f"[ worker ] Error while saving the feedback locally: {traceback.format_exc()}"
@@ -160,6 +166,14 @@ class FeedbackCollector:
                 logging.error(
                     f"[ worker ] Error while sending feedback: {traceback.format_exc()}"
                 )
+
+            # No later sample of this session may be numbered at or below this one. After an
+            # accepted upload seqnum holds the id the cloud filed it under, which is the id
+            # the cloud chose itself when the laptop sent -1. After a failed upload seqnum
+            # still holds the local id, and the cloud may have stored it anyway, so that id
+            # is kept out of use too
+            if feedback.seqnum > self.highest_id_in_cloud:
+                self.highest_id_in_cloud = feedback.seqnum
 
             logging.info(f"Session is still active: {session_still_active}")
 
@@ -207,6 +221,34 @@ class FeedbackCollector:
                 f"[ FeedbackCollector ] Collecting feedbacks for session {collection_login.session_num}"
             )
         self.collection_login = collection_login
+        self.highest_id_in_cloud = await self._look_up_highest_id_in_cloud(collection_login)
+
+    async def _look_up_highest_id_in_cloud(self, login: IamSession) -> int:
+        """The highest sample id the cloud already holds for this session. Numbering continues
+        above it, so a sample is never sent with an id the cloud gave to another one.
+        It is above the local rows whenever samples were uploaded without an id, which happens
+        while the session number is still unknown. Returns 0 when there is nothing to continue
+        from, and also when the question could not be answered: the local rows are then the
+        only thing to count, which is what this build did before."""
+        if login.session_num is None:
+            return 0
+        try:
+            highest_id_in_cloud = (
+                await self.session_service.get_highest_feedback_id_in_cloud(
+                    login, login.session_num
+                )
+            )
+            logging.info(
+                f"[ FeedbackCollector ] The cloud holds ids up to {highest_id_in_cloud} "
+                f"for session {login.session_num}"
+            )
+            return highest_id_in_cloud
+        except Exception:
+            logging.error(
+                "[ FeedbackCollector ] Could not read the cloud's highest id: "
+                + traceback.format_exc()
+            )
+            return 0
 
     async def _look_up_current_session_num(self, login: IamSession) -> int | None:
         """The running session is the lowest one the student has not finished yet.

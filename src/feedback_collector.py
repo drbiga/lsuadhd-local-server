@@ -84,18 +84,32 @@ class FeedbackCollector:
                 return
             self.worker_is_running = True
 
+        try:
+            await self._check_and_run_collection_loop()
+        except Exception:
+            logging.error(
+                f"[ FeedbackCollector ] Collection stopped by an error: {traceback.format_exc()}"
+            )
+        finally:
+            # Clear the flag however the loop ends. A start check that raised (for instance
+            # the server did not answer) used to leave it set, so every later start answered
+            # "already running" and the session got no feedbacks
+            async with self.lock_worker_is_running:
+                self.worker_is_running = False
+
+        logging.info(
+            "Session worker exited."
+        )
+
+    async def _check_and_run_collection_loop(self):
         # Pre-condition checks
         if self.iam_service.get_iam_session() is None:
             logging.error("[ FeedbackCollector ] IamSession is not set, cannot start collection")
-            async with self.lock_worker_is_running:
-                self.worker_is_running = False
             return
 
         session_still_active = await self.session_service.is_session_active()
         if not session_still_active:
             logging.error("[ FeedbackCollector ] No active session, cannot start collection")
-            async with self.lock_worker_is_running:
-                self.worker_is_running = False
             return
 
         # The session number set at login goes stale when the app stays open between
@@ -142,8 +156,8 @@ class FeedbackCollector:
             # and -1 makes the backend assign the id itself, the same path it uses for
             # older clients that send no id at all. If insert_new recorded an id before its
             # save failed, the feedback keeps that recorded id instead of falling back to -1.
-            # One login for this feedback's save and clean-up, even if a /collection call
-            # gives the loop a new one meanwhile
+            # One login for this feedback's save, upload and clean-up, even if a /collection
+            # call gives the loop a new one meanwhile
             feedback.seqnum = -1
             login_for_this_feedback = self.collection_login
             feedback_was_saved_locally = False
@@ -161,7 +175,9 @@ class FeedbackCollector:
             logging.info(json.dumps(feedback.model_dump()))
             answer = LiveUploadAnswer(outcome=LiveUploadOutcome.NO_DECISION)
             try:
-                answer = await self.session_service.ingest_feedback(feedback)
+                answer = await self.session_service.ingest_feedback(
+                    feedback, login_for_this_feedback
+                )
             except TimeoutError:
                 logging.error("[ worker ] The server took too long to respond")
             except Exception as e:
@@ -198,13 +214,6 @@ class FeedbackCollector:
             if not session_still_active:
                 logging.info("Session is not active anymore or collection stopped.")
                 break
-
-        async with self.lock_worker_is_running:
-            self.worker_is_running = False
-
-        logging.info(
-            "Session worker exited."
-        )
 
     async def _collect_feedback_data(self) -> Feedback:
         self.feedback_count += 1
@@ -270,10 +279,11 @@ class FeedbackCollector:
                 )
 
     async def refresh_collection_login(self) -> None:
-        """Collect under a copy of the current login, with the number of the session running
-        now. A copy, so a later login cannot change it mid-collection. If the lookup fails,
-        the number stays None: feedbacks still upload live but are not saved locally. The
-        first accepted upload gives the number back (see _handle_live_upload_answer)."""
+        """Save and upload feedbacks under a copy of the current login, with the number of the
+        session running now. It is a copy, so a login posted later (even by another account on
+        this laptop) cannot change the account or the number mid-collection. If the lookup
+        fails, the number stays None: feedbacks still upload live but are not saved locally.
+        The first accepted upload gives the number back (see _handle_live_upload_answer)."""
         collection_login = self.iam_service.get_iam_session().model_copy(deep=True)
         collection_login.session_num = await self._look_up_current_session_num(collection_login)
         if collection_login.session_num is None:

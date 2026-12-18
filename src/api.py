@@ -15,7 +15,6 @@ from session import IamSession
 
 from feedback_collector import FeedbackCollector
 from browser_service import BrowserService
-from reconcile import reconcile_pending_feedbacks, count_pending_feedbacks
 from updater import is_stale, current_build_id
 
 
@@ -25,7 +24,6 @@ def create_app(
 ) -> FastAPI:
     app = FastAPI()
     tasks = []
-    reconcile_lock = asyncio.Lock()
 
     @app.get("/version")
     async def get_version() -> dict:
@@ -37,9 +35,19 @@ def create_app(
         # so if a new release was published while this build is running, shut down
         # so the user has to relaunch for the update.
         if is_stale():
-            asyncio.get_event_loop().call_later(
-                0.5, os.kill, os.getpid(), signal.SIGINT
-            )
+            if feedback_collector.worker_is_running:
+                # Quitting now would end the running session's feedbacks.
+                # The app updates itself at its next start instead
+                return {"status": "out_of_date"}
+
+            def quit_unless_a_loop_started_meanwhile():
+                # The website fires its pre-session checks in one burst, and one of
+                # them can start the collection loop inside this half-second window.
+                # Re-check at fire time so an update never kills a running session.
+                if not feedback_collector.worker_is_running:
+                    os.kill(os.getpid(), signal.SIGINT)
+
+            asyncio.get_event_loop().call_later(0.5, quit_unless_a_loop_started_meanwhile)
             return {"status": "out_of_date"}
         return {"status": "current"}
 
@@ -129,40 +137,15 @@ def create_app(
             logging.error(f"[stop_collecting] Exception: {e}\n{traceback.format_exc()}")
             raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, {"status": "error", "message": str(e)})
 
+    # The old backup sync is switched off for good: it copied samples into the wrong sessions.
+    # Old website tabs still call these routes, so they answer "nothing to sync" and move on.
     @app.get("/reconcile/pending")
     async def reconcile_pending():
-        # Check how many locally-saved feedbacks never made it to the cloud
-        iam_session = feedback_collector.iam_service.get_iam_session()
-        if iam_session is None:
-            raise HTTPException(status.HTTP_412_PRECONDITION_FAILED, {"status": "error", "message": "No session set"})
-        try:
-            pending = await count_pending_feedbacks(
-                feedback_collector.session_service,
-                feedback_collector.repository,
-                iam_session,
-            )
-            return {"pending": pending}
-        except Exception as e:
-            logging.error(f"[reconcile_pending] Exception: {e}\n{traceback.format_exc()}")
-            raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, {"status": "error", "message": str(e)})
+        return {"pending": 0}
 
     @app.post("/reconcile")
     async def reconcile():
-        # Restore every locally-saved feedback the cloud is missing, then replay each affected session
-        iam_session = feedback_collector.iam_service.get_iam_session()
-        if iam_session is None:
-            raise HTTPException(status.HTTP_412_PRECONDITION_FAILED, {"status": "error", "message": "No session set"})
-        async with reconcile_lock:
-            try:
-                summary = await reconcile_pending_feedbacks(
-                    feedback_collector.session_service,
-                    feedback_collector.repository,
-                    iam_session,
-                )
-                return {"status": "success", **summary}
-            except Exception as e:
-                logging.error(f"[reconcile] Exception: {e}\n{traceback.format_exc()}")
-                raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, {"status": "error", "message": str(e)})
+        return {"status": "success", "feedbacks_recovered": 0, "sessions_synced": [], "unrecoverable": []}
 
     @app.post("/shutdown")
     async def shutdown():
